@@ -550,6 +550,12 @@ struct CarStateSP @0xb86e6369214c01c8 {
   # _update_blr(). DIAGNOSTICS ONLY: nothing may read this to decide anything about braking, the lamps or control.
   brakeLampRelay @6 :BrakeLampRelay;
 
+  # FORK(HONDA_ACCORD_9G_AU) push20: the driver's VSA OFF switch, confirmed - ESP_DISABLED (0x1A4 b3.4) rose while the
+  # SCM's VSA button (0x1A6 b0.4) was held 0.25-1.5 s, with no VSA fault indication this drive
+  # (opendbc/sunnypilot/car/honda/vsa_switch.py). carState.espDisabled stays the raw lamp; this says why it is set.
+  # False on every other car and for any other ESP_DISABLED. opendbc's CarStateSP mirrors it (structs.py).
+  vsaOffSwitch @7 :Bool;
+
   # State of the aftermarket LIN-bus gateway that translates openpilot's steering
   # request to the EPS. Decoded from GW_ACTIVE (0x704). See docs/SP_HUD_STATUS.md.
   struct LinbusGateway {
@@ -913,7 +919,8 @@ struct CustomReserved13 @0xcd96dafb67a082d0 {
 # (panda's max_brake 320); every other car sends none. Kept under its reserved name: service customReserved14.
 struct CustomReserved14 @0xb057204d7deadf3f {
   allowedCounts @0 :UInt16;            # panda's max_brake on this drive, from the safety param: 320
-  ceilingCounts @1 :UInt16;            # the CarController's ceiling now: 320, or 255 after the VSA fallback
+  ceilingCounts @1 :UInt16;            # the CarController's ceiling now: 320, or 255 after the VSA fallback - and, push20,
+                                       # while the driver's confirmed VSA OFF switch holds it (vsaFallback stays False)
   vsaFallback @2 :Bool;                # latched: any VSA / ABS / brake fault or warning seen this drive
   vsaFallbackReason @3 :Text;          # what latched it, '+'-joined: vsaFault, vsaStoredFault, accFaulted, espDisabled,
                                        # vsaMonitorError (or error)
