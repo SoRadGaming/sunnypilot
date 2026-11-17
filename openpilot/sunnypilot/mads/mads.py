@@ -239,6 +239,14 @@ class ModularAssistiveDrivingSystem:
       if self.events.has(EventName.parkBrake):
         self.replace_event(EventName.parkBrake, EventNameSP.silentParkBrake)
         self.transition_paused_state()
+      # FORK(HONDA_ACCORD_9G_AU) push20: the driver's confirmed VSA OFF switch (selfdrived's vsa_off_alert.py raises
+      # silentVsaOff beside upstream's espDisabled). Pause, do not disable: upstream's espDisabled SOFT_DISABLE would take
+      # MADS to disabled after 3 s with "TAKE CONTROL IMMEDIATELY"; the pause's USER_DISABLE comes first in the state
+      # machine, and silentVsaOff on GEARS_ALLOW_PAUSED_SILENT holds it until VSA is on, when MADS resumes by itself.
+      # espDisabled is NOT removed: it is the truth in onroadEvents and keeps `engageable` false. Inside this block, so
+      # with openpilot engaged MADS follows openpilot's (calm) soft disable and pauses as it ends.
+      if self.events_sp.has(EventNameSP.silentVsaOff):
+        self.transition_paused_state()
 
       if self.steering_mode_on_brake == MadsSteeringModeOnBrake.PAUSE:
         if self.pedal_pressed_non_gas_pressed(CS):

@@ -404,6 +404,15 @@ struct OnroadEventSP @0xda96579883444c35 {
     brakeLampsNotLighting @39;
     brakeLampsStuckOn @40;
     brakeLampBoardReminder @41;
+    # FORK(HONDA_ACCORD_9G_AU) push20: the driver's confirmed VSA OFF switch (carStateSP.vsaOffSwitch), see
+    # sunnypilot/selfdrive/selfdrived/vsa_off_alert.py: the calm texts that replace upstream's espDisabled alerts
+    # (vsaOffSwitch), MADS's pause while VSA is off (silentVsaOff), the one prompt when only MADS was engaged
+    # (vsaOffAnnounce) and the disengage chime when openpilot's soft disable ends (vsaOffDisengaged).
+    # Same rule as above if upstream takes these ordinals.
+    vsaOffSwitch @42;
+    silentVsaOff @43;
+    vsaOffAnnounce @44;
+    vsaOffDisengaged @45;
   }
 }
 

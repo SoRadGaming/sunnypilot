@@ -451,4 +451,56 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
   EventNameSP.carBusOffDisengage: {
     ET.IMMEDIATE_DISABLE: ImmediateDisableAlert("Car Bus Error: Car Is Stock"),
   },
+
+  # FORK(HONDA_ACCORD_9G_AU) push20: the driver's confirmed VSA OFF switch (carStateSP.vsaOffSwitch), raised by
+  # vsa_off_alert.py, which also drops upstream's espDisabled alerts on those frames ("TAKE CONTROL IMMEDIATELY", the
+  # looped warningSoft, steerRequired - which the EPS-LKAS board turns into its dash lamp and chime - and the red
+  # warningImmediate of the last half second). Upstream's espDisabled stays in `events`, so openpilot still soft-disables
+  # over 3 s and refuses entry exactly as upstream; these only say it calmly. No alert here carries a visual: 0x500
+  # STEERING_REQUIRED stays 0. One prompt per switch episode (the soft disable's, or vsaOffAnnounce's when only MADS was
+  # engaged), one disengage chime when openpilot's soft disable ends, then a silent banner while VSA stays off. A refused
+  # engagement plays the refuse sound per press, as upstream. Static, so the comma 4's alert walk checks them all. The soft
+  # disable's lasts 0.2 s past its last frame (upstream's 2 s would leave "will disengage" up after VSA is back on).
+  EventNameSP.vsaOffSwitch: {
+    ET.SOFT_DISABLE: Alert(
+      "openpilot will disengage",
+      "VSA switched off",
+      AlertStatus.userPrompt, AlertSize.mid,
+      Priority.MID, VisualAlert.none, AudibleAlert.prompt, .2),
+    ET.NO_ENTRY: NoEntryAlert("VSA Off: Turn VSA On to Engage"),
+    ET.PERMANENT: Alert(
+      "VSA Off",
+      "Turn VSA back on to use openpilot",
+      AlertStatus.normal, AlertSize.mid,
+      Priority.LOWER, VisualAlert.none, AudibleAlert.none, .2),
+  },
+
+  # MADS's pause while the switch keeps VSA off (mads.py, the silentDoorOpen pattern): on GEARS_ALLOW_PAUSED_SILENT, so
+  # MADS does not try its silent resume (which would meet espDisabled's NO_ENTRY on every frame) until VSA is on again.
+  EventNameSP.silentVsaOff: {
+    ET.WARNING: Alert(
+      "",
+      "",
+      AlertStatus.normal, AlertSize.none,
+      Priority.LOWEST, VisualAlert.none, AudibleAlert.none, 0.),
+  },
+
+  # the one prompt when only MADS was engaged at the switch (it pauses; openpilot's own soft disable carries its prompt)
+  EventNameSP.vsaOffAnnounce: {
+    ET.PERMANENT: Alert(
+      "VSA Off",
+      "Lane keeping paused until VSA is on",
+      AlertStatus.normal, AlertSize.mid,
+      Priority.LOW, VisualAlert.none, AudibleAlert.prompt, 3.),
+  },
+
+  # the disengage chime when openpilot's soft disable over the switch has run out (upstream would have played the red
+  # warningImmediate for its last half second instead)
+  EventNameSP.vsaOffDisengaged: {
+    ET.PERMANENT: Alert(
+      "VSA Off",
+      "openpilot disengaged",
+      AlertStatus.normal, AlertSize.mid,
+      Priority.LOW, VisualAlert.none, AudibleAlert.disengage, 2.),
+  },
 }

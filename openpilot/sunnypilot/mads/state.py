@@ -17,8 +17,11 @@ EventNameSP = custom.OnroadEventSP.EventName
 ACTIVE_STATES = (State.enabled, State.softDisabling, State.overriding)
 ENABLED_STATES = (State.paused, *ACTIVE_STATES)
 
+# FORK(HONDA_ACCORD_9G_AU) push20: silentVsaOff - MADS pauses while the driver's confirmed VSA OFF switch keeps VSA off
+# (mads.py), and an LKAS press then arms it paused; it resumes by itself when VSA is on (vsa_off_alert.py)
 GEARS_ALLOW_PAUSED_SILENT = [EventNameSP.silentWrongGear, EventNameSP.silentReverseGear, EventNameSP.silentBrakeHold,
-                             EventNameSP.silentDoorOpen, EventNameSP.silentSeatbeltNotLatched, EventNameSP.silentParkBrake]
+                             EventNameSP.silentDoorOpen, EventNameSP.silentSeatbeltNotLatched, EventNameSP.silentParkBrake,
+                             EventNameSP.silentVsaOff]
 GEARS_ALLOW_PAUSED = [EventName.wrongGear, EventName.reverseGear, EventName.brakeHold,
                       EventName.doorOpen, EventName.seatbeltNotLatched, EventName.parkBrake]
 
