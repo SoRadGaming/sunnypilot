@@ -15,6 +15,91 @@ is `docs/SP_GATEWAY_FIRMWARE.md`.
 
 ---
 
+## 2026-11-18 — push20: pressing VSA OFF no longer sets off the alarm; lane keeping pauses and comes back, the brake ceiling comes back (boards unchanged)
+
+You pressed VSA OFF on route 191 (Tue 17 Nov, about 1:00 am, braking for a red light) and "the car freaks out". It was
+not the car: only the VSA's own state bits moved, nothing faulted, and the radar, CMBS, EPS and camera did not react.
+It was openpilot and the board. Lane keeping (MADS) was on, so openpilot threw "TAKE CONTROL IMMEDIATELY / Electronic
+Stability Control Disabled" with the looping alarm, and its steer-required visual made the board light Steering Required
+on the dash with a chime. MADS then went off, your two LKAS presses got "refuse", and the brake ceiling dropped from 320
+to 255 until you switched the car off, although VSA was back on 25 s later. You chose option A (2026-11-18): keep
+upstream's rule - openpilot does not drive with VSA off - but say it calmly, pause lane keeping instead of turning it off,
+and give the brake ceiling back when VSA is on; and keep the radar's stand-down frame byte-identical. **Branch `push20`
+on push19 (`3249675f1`); opendbc branch `push20` on `be96a51b`. Panda, the EPS-LKAS board and the BLR unchanged. Not
+driven yet.** The details are in `docs/fork/VSA-OFF-SWITCH.md`.
+
+### What you will notice when you press VSA OFF
+
+* **openpilot engaged:** "openpilot will disengage / VSA switched off" with **one prompt**, and after the same 3 s as
+  before, **one disengage chime**. No "TAKE CONTROL IMMEDIATELY", no looping alarm, no red last half second.
+  Switching VSA back on inside the 3 s keeps openpilot engaged, as before.
+* **Only lane keeping engaged** (route 191): one prompt, "VSA Off / Lane keeping paused until VSA is on". Lane keeping
+  **pauses** (dashed lanes) instead of switching off, and **comes back by itself** when you turn VSA back on.
+  With openpilot engaged too, lane keeping pauses as openpilot disengages and comes back the same way.
+* **No Steering Required lamp and no chime from the board**: no openpilot alert for VSA OFF carries a visual any more,
+  so 0x500 STEERING_REQUIRED stays 0.
+* **While VSA stays off**: a silent banner, "VSA Off / Turn VSA back on to use openpilot". SET or LKAS gives
+  "openpilot Unavailable / VSA Off: Turn VSA On to Engage" with one refuse per press. LKAS while lane keeping is paused
+  turns it off (the disengage sound, as always); LKAS while it is off arms it (paused), and it then comes back by itself
+  when VSA is on. openpilot itself needs SET/RES after VSA is back on, as always.
+* **Brake ceiling**: 255 while VSA is off - entered mid-brake it steps down 320 -> 288 -> 256 -> 255, as the fault
+  fallback does - and **320 again as soon as VSA is on**. No more 255 to key-off for pressing the switch.
+* Nothing engaged: just the silent banner.
+
+### What still happens exactly as in push19
+
+* **A real VSA fault**: VSA Fault texts, the fault fallback to 255 for the rest of the drive, refusal while it is
+  stored - unchanged. The calm path is only for a press push20 can **confirm** was your switch: the VSA OFF lamp bit
+  (0x1A4 b3.4) rising while the SCM's VSA button bit (0x1A6 b0.4) has been held 0.25-1.5 s, after the VSA's 5 s start-up
+  check, with **no VSA fault indication anywhere in the drive** (the ten fault/lamp bits, 0x1EA's inertial-invalid bit,
+  BRAKE_ERROR, vsaFault, vsaStoredFault). Anything else - a fault, a lamp without a press, a press at the wrong time, a
+  fault at any point in the drive - is push19's alarm and latch, frame for frame. On every edge on record the lamp came
+  0.53 s into the hold (routes 06 and 191, both directions).
+* **The ACC stand-down (MAIN_ON=0)**: the only change in its path is that the newly defined VSA button bit is forced to
+  0 on the radar's 0x1A6, so the frame is **byte-identical to push19's**: checked on all 103,690 0x1A6 frames of routes
+  06 and 191, the 161 with the button held among them. CMBS/AEB forwarding untouched; 0x1A4 still reaches the radar and
+  camera untouched.
+* openpilot still never drives with VSA off (upstream's rule since 2016): there is still no evidence the VSA carries out
+  openpilot's brake requests with VSA off.
+
+### How it works
+
+* opendbc: `VSA_TOGGLE` (0x1A6 b0.4) and a logged-only `VSA_MODE_PULSE_B4_3` (0x1A4 b4.3) in the Accord's DBC
+  fragments; `vsa_switch.py` (`VsaSwitchMonitor`) decides on the lamp's edge frame and sets the new
+  `carStateSP.vsaOffSwitch`; brake320's `Brake320Fallback` holds 255 (`hold = "vsaOffSwitch"`) instead of latching while
+  it is set; `create_scm_buttons_no_cruise()` zeroes `VSA_TOGGLE`.
+* openpilot: cereal `CarStateSP.vsaOffSwitch @7` and `OnroadEventSP` `vsaOffSwitch @42`, `silentVsaOff @43`,
+  `vsaOffAnnounce @44`, `vsaOffDisengaged @45`; `vsa_off_alert.py` raises them beside upstream's `espDisabled`
+  (which stays, so the soft disable and the refusal are upstream's) and drops upstream's espDisabled alerts; MADS pauses
+  on `silentVsaOff` like a door or a gear.
+* Over every route on disk with full-rate VSA frames (210), push20's monitors find exactly the two switch edges (06,
+  191) and no unconfirmed one, and every VSA fault episode (110, 112, 155, 158 live; 111, 113 stored) latches as before.
+
+### Next drive (press VSA OFF once, then ON)
+
+* errorLogMessage: `vsaswitch: VSA OFF by the driver's switch (button held, 0.53 s ...)`, then `vsaswitch: VSA back on`;
+  `hondabrake hold=vsaOffSwitch` then `hondabrake hold released`; **no** `hondabrake fallback=espDisabled`.
+* carStateSP.vsaOffSwitch over the episode; customReserved14 `ceilingCounts` 255 then 320, `vsaFallback` False.
+* On screen and dash: one prompt, the VSA Off banner, no "TAKE CONTROL IMMEDIATELY", no Steering Required lamp or
+  board chime; MADS paused, then back on by itself.
+* Bus 2 0x1A6: bit 4 always 0, MAIN_ON 0.
+* If any `vsaswitch: ESP_DISABLED set, not the driver's switch` line appears, the press was not confirmed and you got
+  push19's behaviour - the line says why.
+
+### Tests
+
+`test_vsa_switch.py` (the rule, the real frames of 06 and 191, the fault fixtures, the stand-down identity),
+`test_elesys_brake320.py` (the hold, the walk-down and 320 back, faults still latch), `test_vsa_off_alert.py` (through
+selfdrived's state machine, MADS and the AlertManager: calm sounds and texts, no visual, MADS paused and resumed, and
+push19 frame for frame without the flag), `test_mads_vsa_off.py`. Against push19 (`3249675f1` / `be96a51b`), same
+machine: the CI job (`tools/op.sh test`) 3659 passed, 46 skipped, 1 xfailed (push19 3638 / 46 / 1: the 21 new
+openpilot tests); opendbc's Honda car and sunnypilot car tests 432 passed (push19 404: the 28 new); panda's Honda
+safety tests 1437 passed, 108 skipped, the DBC/CAN tests 49 and opendbc's car tests 773 passed, 38 skipped - all
+equal to push19; sunnypilot selfdrived, selfdrived and MADS tests 300 (279); card, car and comma 4 HUD tests 554
+(554). No failure anywhere.
+
+---
+
 ## 2026-11-11 — push19: red lights stop the way queue stops do (Fix A), and gentle queue stops finish at the normal gap (stop-gap) (boards unchanged)
 
 You asked, after the 17f-183 report: "build 1 and 2, push when ready" - 1 being red-light Fix A, 2 the queue stop-gap
