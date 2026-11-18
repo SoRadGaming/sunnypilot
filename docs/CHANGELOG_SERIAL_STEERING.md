@@ -41,9 +41,11 @@ driven yet.** The details are in `docs/fork/VSA-OFF-SWITCH.md`.
 * **While VSA stays off**: a silent banner, "VSA Off / Turn VSA back on to use openpilot". SET or LKAS gives
   "openpilot Unavailable / VSA Off: Turn VSA On to Engage" with one refuse per press. LKAS while lane keeping is paused
   turns it off (the disengage sound, as always); LKAS while it is off arms it (paused), and it then comes back by itself
-  when VSA is on. openpilot itself needs SET/RES after VSA is back on, as always.
+  when VSA is on. A refused SET does not arm lane keeping. openpilot itself needs SET/RES after VSA is back on, as
+  always.
 * **Brake ceiling**: 255 while VSA is off - entered mid-brake it steps down 320 -> 288 -> 256 -> 255, as the fault
-  fallback does - and **320 again as soon as VSA is on**. No more 255 to key-off for pressing the switch.
+  fallback does - and **320 again once VSA is on** (if openpilot is still braking beyond the old ceiling at that moment,
+  255 until that brake eases, so the ceiling never jumps up mid-brake). No more 255 to key-off for pressing the switch.
 * Nothing engaged: just the silent banner.
 
 ### What still happens exactly as in push19
@@ -53,8 +55,13 @@ driven yet.** The details are in `docs/fork/VSA-OFF-SWITCH.md`.
   (0x1A4 b3.4) rising while the SCM's VSA button bit (0x1A6 b0.4) has been held 0.25-1.5 s, after the VSA's 5 s start-up
   check, with **no VSA fault indication anywhere in the drive** (the ten fault/lamp bits, 0x1EA's inertial-invalid bit,
   BRAKE_ERROR, vsaFault, vsaStoredFault). Anything else - a fault, a lamp without a press, a press at the wrong time, a
-  fault at any point in the drive - is push19's alarm and latch, frame for frame. On every edge on record the lamp came
+  fault earlier in the drive - is push19's alarm and latch, frame for frame. On every edge on record the lamp came
   0.53 s into the hold (routes 06 and 191, both directions).
+* **A fault indication while VSA is off by your switch** ends the calm path on that frame and gives push19's end state:
+  the 255 latch to key-off, upstream's texts, and lane keeping paused by the switch switched **off** - with push19's
+  "TAKE CONTROL IMMEDIATELY / Electronic Stability Control Disabled" alarm (and so the board's lamp and chime) - so it
+  never comes back by itself. If openpilot is still in its 3 s soft disable, that soft disable carries on exactly as
+  push19's. (The earlier frames of the episode were calm, so this is push19's end state, not push19 frame for frame.)
 * **The ACC stand-down (MAIN_ON=0)**: the only change in its path is that the newly defined VSA button bit is forced to
   0 on the radar's 0x1A6, so the frame is **byte-identical to push19's**: checked on all 103,690 0x1A6 frames of routes
   06 and 191, the 161 with the button held among them. CMBS/AEB forwarding untouched; 0x1A4 still reaches the radar and
@@ -67,13 +74,43 @@ driven yet.** The details are in `docs/fork/VSA-OFF-SWITCH.md`.
 * opendbc: `VSA_TOGGLE` (0x1A6 b0.4) and a logged-only `VSA_MODE_PULSE_B4_3` (0x1A4 b4.3) in the Accord's DBC
   fragments; `vsa_switch.py` (`VsaSwitchMonitor`) decides on the lamp's edge frame and sets the new
   `carStateSP.vsaOffSwitch`; brake320's `Brake320Fallback` holds 255 (`hold = "vsaOffSwitch"`) instead of latching while
-  it is set; `create_scm_buttons_no_cruise()` zeroes `VSA_TOGGLE`.
+  it is set and until the lamp clears; `create_scm_buttons_no_cruise()` zeroes `VSA_TOGGLE`.
 * openpilot: cereal `CarStateSP.vsaOffSwitch @7` and `OnroadEventSP` `vsaOffSwitch @42`, `silentVsaOff @43`,
-  `vsaOffAnnounce @44`, `vsaOffDisengaged @45`; `vsa_off_alert.py` raises them beside upstream's `espDisabled`
-  (which stays, so the soft disable and the refusal are upstream's) and drops upstream's espDisabled alerts; MADS pauses
-  on `silentVsaOff` like a door or a gear.
+  `vsaOffAnnounce @44`, `vsaOffDisengaged @45`, `vsaOffFault @46`; `vsa_off_alert.py` raises them beside upstream's
+  `espDisabled` (which stays, so the soft disable and the refusal are upstream's) and drops upstream's espDisabled
+  alerts; MADS pauses on `silentVsaOff` like a door or a gear.
 * Over every route on disk with full-rate VSA frames (210), push20's monitors find exactly the two switch edges (06,
   191) and no unconfirmed one, and every VSA fault episode (110, 112, 155, 158 live; 111, 113 stored) latches as before.
+
+### Review fixes (2026-11-18, before any drive)
+
+The verify stage replayed push20 against push19, reviewed it adversarially and ran the whole suite. What it found and
+what changed:
+
+* **A fault during a confirmed episode left lane keeping paused** - with a persistent "openpilot Unavailable" banner and
+  a refuse nobody asked for - **and lane keeping then came back by itself** when VSA was switched on. Now the paused
+  MADS is switched off on the fault frame with push19's alarm (`vsaOffFault @46`, an IMMEDIATE_DISABLE that moves only
+  MADS; not raised beside accFaulted, which disables it with the VSA's own text), the calm texts come off the screen,
+  and nothing calm returns until the VSA OFF lamp has cleared.
+* **selfdrived could see the flag drop before the lamp** when VSA went back on while it was a few frames behind (it
+  reads carState oldest-first and carStateSP newest-first): about half a second of "TAKE CONTROL IMMEDIATELY" with the
+  board's lamp and chime, or - with the fix above - a false fault. selfdrived now records the carState's logMonoTime;
+  while the carStateSP it holds is newer (card sends carStateSP first, so newer means a later frame), a drop of the flag
+  waits for the carState it belongs to, at most 0.5 s.
+* **"One prompt" held only without LKAS presses**: the AlertManager keeps an alert for its whole duration and shows it
+  again when a higher-priority one ends, and the comma plays a sound whenever the alert's sound changes - so on route
+  191's real input the prompt played again after the first LKAS press's disengage, and a refuse again after the last.
+  The episode's one-shot alerts now come off when a new sounding alert arrives and when the episode ends; route 191's
+  input gives prompt, disengage, refuse, disengage - one sound per press.
+* **The brake ceiling could step 255 -> 320 in one send** if the hold ended mid-brake (VSA back on inside openpilot's
+  3 s while braking beyond the old ceiling). Now 255 until that request eases below the old ceiling's (`post_hold`).
+  And the hold ends only when the lamp reads clear: a 0x1A4 silence mid-episode (which restarts the VSA's 5 s start-up
+  window) used to give 320 back for about 5.5 s with VSA still off; it now keeps 255 until espDisabled latches.
+* **With unified engagement mode (sunnypilot's default) a refused SET armed lane keeping**, which then came on by
+  itself when VSA was back on. SET no longer arms it; an LKAS press still does, as described above.
+* Tests: the fault guard's bits are pinned by name (removing one used to pass every test), a second VSA OFF episode
+  and the no-announcement-while-engaged rule are tested, and the test that failed at random in the CI job (another
+  test file overwrote a shared event table, and the runner reuses its worker processes) restores the table itself.
 
 ### Next drive (press VSA OFF once, then ON)
 
@@ -88,15 +125,19 @@ driven yet.** The details are in `docs/fork/VSA-OFF-SWITCH.md`.
 
 ### Tests
 
-`test_vsa_switch.py` (the rule, the real frames of 06 and 191, the fault fixtures, the stand-down identity),
-`test_elesys_brake320.py` (the hold, the walk-down and 320 back, faults still latch), `test_vsa_off_alert.py` (through
-selfdrived's state machine, MADS and the AlertManager: calm sounds and texts, no visual, MADS paused and resumed, and
-push19 frame for frame without the flag), `test_mads_vsa_off.py`. Against push19 (`3249675f1` / `be96a51b`), same
-machine: the CI job (`tools/op.sh test`) 3659 passed, 46 skipped, 1 xfailed (push19 3638 / 46 / 1: the 21 new
-openpilot tests); opendbc's Honda car and sunnypilot car tests 432 passed (push19 404: the 28 new); panda's Honda
-safety tests 1437 passed, 108 skipped, the DBC/CAN tests 49 and opendbc's car tests 773 passed, 38 skipped - all
-equal to push19; sunnypilot selfdrived, selfdrived and MADS tests 300 (279); card, car and comma 4 HUD tests 554
-(554). No failure anywhere.
+`test_vsa_switch.py` (the rule, the fault guard by name, the real frames of 06 and 191, the fault fixtures, the
+stand-down identity), `test_elesys_brake320.py` (the hold, the walk-down, 320 back only to a request that earns it,
+the hold kept through a VSA silence, faults still latch), `test_vsa_off_alert.py` (through selfdrived's state machine,
+MADS and the AlertManager: calm sounds and texts, no visual, MADS paused and resumed, push19 frame for frame without
+the flag, push19's end state after a fault, carStateSP ahead of carState, one prompt with LKAS presses, a second
+episode, unified engagement mode), `test_mads_vsa_off.py`. With the review fixes (sunnypilot `977f9e169`, opendbc
+`866c935a`), against push19 (`3249675f1` / `be96a51b`), same machine: the CI job (`tools/op.sh test`) 3673 passed,
+45 skipped, 1 xfailed, twice (push19 3638 / 46 / 1; 3756 collected against push19's 3721: the 35 new openpilot tests;
+the skip count moves with how setUpClass skips are batched); opendbc's own suite 9998 passed, 957 skipped (push19
+9967 / 957: the 31 new), its Honda subset under -W error 2673 passed, 135 skipped; panda's Honda safety tests 1437
+passed, 108 skipped, the DBC/CAN tests 49 and opendbc's car tests 773 passed, 38 skipped - all equal to push19;
+sunnypilot selfdrived, selfdrived and MADS tests 314 (279); card, car and comma 4 HUD tests 554 (554). No failure
+anywhere. Each review fix has a mutant that undoes it, and the tests kill all 13.
 
 ---
 

@@ -3,7 +3,8 @@
 HONDA_ACCORD_9G_AU only. Owner decision 2026-11-18, **option A**: when the driver switches VSA off, openpilot still
 disengages and still refuses to engage while VSA is off - upstream's rule - but it says so calmly, MADS lane keeping
 pauses and comes back by itself, and the brake ceiling goes back to 320 when VSA is on again. Anything that is not
-clearly the driver's switch, and any VSA fault, behaves exactly as push19.
+clearly the driver's switch behaves exactly as push19, and a VSA fault indication during a switch episode ends it with
+push19's end state (section 6a).
 
 Times below are seconds from each route's first carState. Notation bB.k = byte B, bit k (k=7 the MSB), which is also
 the DBC start bit 8B+k.
@@ -17,9 +18,14 @@ the DBC start bit 8B+k.
 | the dash | "Steering Required" lamp and a chime from the EPS-LKAS board (0x500 STEERING_REQUIRED) | nothing: no alert carries a visual, so 0x500 STEERING_REQUIRED stays 0 |
 | while VSA stays off | nothing, until a press: "openpilot Unavailable / Electronic Stability Control Disabled" and a refuse | a silent banner "VSA Off / Turn VSA back on to use openpilot"; a SET or LKAS press: "openpilot Unavailable / VSA Off: Turn VSA On to Engage" and one refuse |
 | LKAS while VSA is off | refused | MADS paused by the switch: a press turns it off (disengage sound); MADS off: a press arms it paused (one refuse, the calm text), and it resumes by itself when VSA is on |
+| SET while VSA is off, unified engagement mode on | refused, MADS stays off | the same: refused, MADS stays off (a refused SET does not arm it) |
 | VSA back on inside openpilot's 3 s | openpilot stays engaged | the same |
-| brake ceiling | 255 from the press **to key-off** | 255 while VSA is off, **320 again** when it is on |
+| brake ceiling | 255 from the press **to key-off** | 255 while VSA is off, **320 again** when it is on - to a request that earns it again (a brake beyond the old ceiling still running then keeps 255 until it eases) |
 | VSA back on | engage again by hand | MADS resumes by itself; openpilot needs SET/RES as always |
+| a VSA fault indication while VSA is off by the switch | - | push19's end state: brake320 latched to key-off, upstream's texts; a MADS paused by the switch is switched off with push19's "TAKE CONTROL IMMEDIATELY / Electronic Stability Control Disabled" alarm and never resumes by itself; openpilot's soft disable, if still running, carries on as push19's |
+
+Every sound belongs to a press or an event: the AlertManager no longer brings the prompt, or a press's refuse, back
+after another sounding alert (route 191's three LKAS presses: prompt, disengage, refuse, disengage).
 
 Nothing on any bus changes. 0x1A4 still reaches the radar and the camera untouched, so CMBS sees the real VSA state;
 the radar's stand-down 0x1A6 is byte-identical to push19's (section 5); panda and both boards are unchanged.
@@ -106,15 +112,40 @@ Stock ACC mode forwards the car's own 0x1A6 and is untouched.
 | layer | change |
 |---|---|
 | opendbc `carstate_ext.py` | runs `VsaSwitchMonitor` after `VsaFaultMonitor`, sets `carStateSP.vsaOffSwitch`, hands it to brake320 |
-| brake320 (`brake_ceiling.py`) | espDisabled with the switch is no latch: `Brake320Fallback.hold` = `vsaOffSwitch`, and `ElesysBrakeCeiling` uses 255 while it holds (the walk-down from 320 mid-brake is the latch's: 320 -> 288 -> 256 -> 255), 320 after. Unconfirmed espDisabled, vsaFault, vsaStoredFault, accFaulted and a monitor error latch as before; a fault during the hold latches. customReserved14's `ceilingCounts` shows 255 during the hold with `vsaFallback` False; `hondabrake hold=...` / `hold released` lines in errorLogMessage |
-| openpilot (`vsa_off_alert.py`, `selfdrived.py`) | upstream's `espDisabled` stays in `events` (soft disable, no entry); with the flag, the SP events `vsaOffSwitch` (calm SOFT_DISABLE / NO_ENTRY / silent PERMANENT), `vsaOffAnnounce` (the one prompt when only MADS was engaged) and `vsaOffDisengaged` (the disengage chime) are raised, and upstream's `espDisabled` alerts are dropped - also any already in the AlertManager |
-| MADS (`mads.py`, `state.py`) | `silentVsaOff` pauses MADS (the `silentDoorOpen` pattern, on `GEARS_ALLOW_PAUSED_SILENT`); with openpilot engaged MADS follows openpilot's soft disable and lands paused; it resumes through the ordinary silent resume when VSA is on |
-| EPS-LKAS board, BLR, panda | unchanged (no visual alert, so no 0x500 STEERING_REQUIRED) |
+| brake320 (`brake_ceiling.py`) | espDisabled with the switch is no latch: `Brake320Fallback.hold` = `vsaOffSwitch`, and `ElesysBrakeCeiling` uses 255 while it holds (the walk-down from 320 mid-brake is the latch's: 320 -> 288 -> 256 -> 255), 320 after. The hold ends when ESP_DISABLED reads clear, not when the flag drops with it still set (a 0x1A4 silence restarts the start-up window; the hold keeps 255 until espDisabled latches). A hold that ends under a request earning more than 255 keeps 255 until the request no longer does (`ElesysBrakeCeiling.post_hold`), so 320 never returns as a 65-count step mid-brake. Unconfirmed espDisabled, vsaFault, vsaStoredFault, accFaulted and a monitor error latch as before; a fault during the hold latches. customReserved14's `ceilingCounts` shows 255 during the hold (and the post-hold wait) with `vsaFallback` False; `hondabrake hold=...` / `hold released` lines in errorLogMessage |
+| openpilot (`vsa_off_alert.py`, `selfdrived.py`) | upstream's `espDisabled` stays in `events` (soft disable, no entry); with the flag, the SP events `vsaOffSwitch` (calm SOFT_DISABLE / NO_ENTRY / silent PERMANENT), `vsaOffAnnounce` (the one prompt when only MADS was engaged) and `vsaOffDisengaged` (the disengage chime) are raised, and upstream's `espDisabled` alerts are dropped - also any already in the AlertManager. The episode's one-shot alerts (the prompt, the disengage chime's banner, a press's refuse) come off when a new sounding alert arrives and when the episode ends, so the AlertManager never replays them. `vsaOffFault` and the carStateSP pairing: section 6a |
+| MADS (`mads.py`, `state.py`) | `silentVsaOff` pauses MADS (the `silentDoorOpen` pattern, on `GEARS_ALLOW_PAUSED_SILENT`); with openpilot engaged MADS follows openpilot's soft disable and lands paused; it resumes through the ordinary silent resume when VSA is on. While `silentVsaOff` is raised, unified engagement mode does not arm MADS on a refused SET/RES (`block_unified_engagement_mode()`); an LKAS press still does |
+| EPS-LKAS board, BLR, panda | unchanged (no visual alert on the calm path, so no 0x500 STEERING_REQUIRED; the fault ending's alarm is push19's and does carry it) |
+
+## 6a. When the episode ends some other way
+
+**A fault indication.** `vsa_switch.py` drops the flag on the first frame any guard indication appears (or the VSA's
+frames stop for 0.5 s, or the monitor itself fails) and confirms nothing again that drive. In selfdrived that is the
+flag gone while upstream's `espDisabled` is still raised. From that frame `vsa_off_alert.py` stops replacing upstream's
+alerts and raises `vsaOffFault` (`OnroadEventSP @46`, IMMEDIATE_DISABLE with push19's "TAKE CONTROL IMMEDIATELY /
+Electronic Stability Control Disabled", warningImmediate and steerRequired - the alert upstream's espDisabled ends its
+soft disable on) while MADS is still enabled and openpilot is off - that is, MADS paused by the switch. selfdrived's
+state machine never reads `events_sp`, so it moves only MADS: paused -> disabled, on that frame, and it does not come back
+when VSA is switched on. Not raised beside another IMMEDIATE_DISABLE (accFaulted, which disables MADS with the VSA's own
+text), nor while openpilot is still soft-disabling: that soft disable carries on as push19's, alerts included, and MADS
+ends with it. The calm one-shot alerts are taken off the screen; nothing calm returns until ESP_DISABLED has cleared.
+brake320 latches on the same frame in opendbc. The episode's earlier frames were calm, so this is push19's end state,
+not push19 frame for frame. A drop that is only one frame after the edge (0x1EA arriving a batch late) is handled the
+same way.
+
+**selfdrived behind.** selfdrived takes carState with `recv_one` (the oldest queued) and carStateSP with `sm.update(0)`
+(the newest). When VSA comes back on, the flag clears two fresh 0x1A4 frames after `carState.espDisabled`, so with
+selfdrived three or more frames behind it could see the flag gone beside `espDisabled` - which used to bring back
+upstream's alarm for about half a second, and with the fault ending above would read as a fault. card creates carStateSP
+before carState on every frame, so a carStateSP whose logMonoTime is larger than the carState being processed is from a
+later frame: selfdrived now records the carState's logMonoTime in `data_sample()` and passes `sp_ahead`; while it is
+true a drop of the flag waits for its own carState, at most 0.5 s (`AHEAD_HOLD_FRAMES`). A rise is taken at once.
 
 ## 7. Not known, and next-drive checks
 
 * n = 2 switch episodes, both pressed at low speed or standstill with openpilot not engaged. The engaged path (calm 3 s
-  soft disable, disengage chime, MADS landing paused) is proven only by the tests.
+  soft disable, disengage chime, MADS landing paused) is proven only by the tests and a synthetic replay. So is the
+  fault ending (section 6a): no route on disk has a fault indication during a switch episode.
 * There is still no evidence that the VSA carries out openpilot's 0x1FA brake requests with VSA off, which is why
   openpilot is not kept engaged (option C), and route 191's EPS was never asked for torque with VSA off (option B).
 
