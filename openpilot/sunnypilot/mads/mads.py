@@ -172,6 +172,12 @@ class ModularAssistiveDrivingSystem:
     if not self.unified_engagement_mode:
       return True
 
+    # FORK(HONDA_ACCORD_9G_AU) push20: VSA off by the driver's confirmed switch (silentVsaOff). openpilot refuses SET/RES
+    # (upstream's espDisabled NO_ENTRY), and the refused press must not arm MADS paused either: lateral would then come
+    # on by itself when VSA is back on. As with UEM off; an LKAS press still arms it (vsa_off_alert.py).
+    if self.events_sp.has(EventNameSP.silentVsaOff):
+      return True
+
     if self.enabled:
       return True
 

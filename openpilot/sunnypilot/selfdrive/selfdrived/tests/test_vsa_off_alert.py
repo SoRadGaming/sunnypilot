@@ -15,8 +15,13 @@ What it must do, through selfdrived's own state machine, the real MADS, the Aler
   * MADS pauses instead of disabling and resumes by itself when VSA is on - with only MADS engaged (route 191), and when
     openpilot's soft disable over the switch ends; an LKAS press while VSA is off turns a paused MADS off, and arms a
     disabled one (paused) with one refuse and the calm text;
-  * without carStateSP.vsaOffSwitch (an unconfirmed ESP_DISABLED, or a VSA fault, which drops the flag) every frame is
-    push19's, alert for alert.
+  * without carStateSP.vsaOffSwitch (an unconfirmed ESP_DISABLED) every frame is push19's, alert for alert;
+  * a fault during an episode (the flag drops with ESP_DISABLED still set) gives push19's end state: a paused MADS is
+    disabled with push19's alarm and never resumes, openpilot's soft disable carries on as push19's, the calm texts go;
+  * carStateSP a frame ahead of carState at the episode's end is not taken for a fault (at most 0.5 s);
+  * one prompt: the AlertManager does not bring the prompt (or a press's refuse) back after an LKAS press's alert, and
+    a second episode gets its own; no announcement while openpilot is engaged;
+  * unified engagement mode: a refused SET while VSA is off does not arm MADS.
 """
 import re
 from pathlib import Path
@@ -34,7 +39,8 @@ from openpilot.sunnypilot.mads.mads import ModularAssistiveDrivingSystem
 from openpilot.sunnypilot.mads.state import GEARS_ALLOW_PAUSED_SILENT
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP, EVENTS_SP, ET, Alert, AudibleAlert, VisualAlert, \
   Priority, AlertStatus
-from openpilot.sunnypilot.selfdrive.selfdrived.vsa_off_alert import VsaOffAlert, REPLACES, ANNOUNCE_FRAMES
+from openpilot.sunnypilot.selfdrive.selfdrived.vsa_off_alert import VsaOffAlert, REPLACES, ANNOUNCE_FRAMES, \
+  AHEAD_HOLD_FRAMES, ONE_SHOT, sp_ahead
 
 EventName = log.OnroadEvent.EventName
 EventNameSP = custom.OnroadEventSP.EventName
@@ -54,6 +60,12 @@ FONTS = ROOT / "selfdrive/assets/fonts"
 OURS = (EventNameSP.vsaOffSwitch, EventNameSP.silentVsaOff, EventNameSP.vsaOffAnnounce, EventNameSP.vsaOffDisengaged)
 HARSH_SOUNDS = (AudibleAlert.warningSoft, AudibleAlert.warningImmediate)
 NO_GW = SimpleNamespace(present=False, grantValid=False, granted=False, grantSeq=0, grantReason=0)
+FAULT_ALERT = ("TAKE CONTROL IMMEDIATELY", "Electronic Stability Control Disabled", AudibleAlert.warningImmediate,
+               VisualAlert.steerRequired)
+# collection imports every test module before any test runs, so this is the table as shipped. test_mads_state_machine's
+# make_event() overwrites EVENTS_SP[0] (lkasEnable) and never puts it back; test_runner.py reuses its worker processes,
+# so a Drive built after it in the same worker saw a broken lkasEnable (push20 suite: an order-dependent failure)
+PRISTINE_EVENTS_SP = dict(EVENTS_SP)
 
 
 def car_state(lkas=False):
@@ -68,12 +80,13 @@ class Drive:
   """selfdrived's per-frame path for this: car events -> the helper -> selfdrived's state machine -> MADS -> alerts ->
   helper.adjust_alerts -> AlertManager. helper=None is push19 (no helper at all)."""
 
-  def __init__(self, mocker, op=False, mads=False, mads_toggle=True, helper=True):
+  def __init__(self, mocker, op=False, mads=False, mads_toggle=True, helper=True, uem=False):
+    EVENTS_SP.update(PRISTINE_EVENTS_SP)
     sd = mocker.MagicMock()
     sd.CP = structs.CarParams()
     sd.CP.brand = "honda"
     sd.CP_SP = structs.CarParamsSP()
-    values = {"Mads": mads_toggle, "MadsSteeringMode": MadsSteeringModeOnBrake.PAUSE}
+    values = {"Mads": mads_toggle, "MadsSteeringMode": MadsSteeringModeOnBrake.PAUSE, "MadsUnifiedEngagementMode": uem}
     sd.params = mocker.MagicMock()
     sd.params.get_bool = mocker.MagicMock(side_effect=lambda k, *a, **kw: bool(values.get(k, False)))
     sd.params.get = mocker.MagicMock(side_effect=lambda k, *a, **kw: values.get(k))
@@ -93,6 +106,7 @@ class Drive:
     self.mads = ModularAssistiveDrivingSystem(sd)
     self.mads.enabled_toggle = mads_toggle
     self.mads.steering_mode_on_brake = MadsSteeringModeOnBrake.PAUSE
+    self.mads.unified_engagement_mode = uem
     if mads:
       self.mads.state_machine.state = MadsState.enabled
       self.mads.enabled = self.mads.active = True
@@ -102,22 +116,28 @@ class Drive:
     self.am = AlertManager()
     self.frame = 0
     self.rows: list[tuple] = []   # (text1, text2, sound, visual, alert type, openpilot state, MADS state)
+    self.out: list[list] = []     # the helper's EventNameSP per frame
 
-  def step(self, esp=False, switch=False, lkas=False, set_btn=False, n=1):
+  def step(self, esp=False, switch=False, lkas=False, set_btn=False, n=1, extra=(), ahead=False):
     for _ in range(n):
       sd = self.sd
       sd.events.clear()
       sd.events_sp.clear()
       if esp:
         sd.events.add(EventName.espDisabled)   # car_events.py, from carState.espDisabled
+      for e in extra:
+        sd.events.add(e)
       if set_btn:
         sd.events.add(EventName.buttonEnable)
       cs_sp = SimpleNamespace(linbusGateway=NO_GW, vsaOffSwitch=switch)
       sd.sm['carStateSP'] = cs_sp
+      out = []
       if self.helper is not None:
-        for e in self.helper.update(sd.events, cs_sp, self.ssm.state, self.ssm.soft_disable_timer, sd.enabled,
-                                    self.mads.enabled):
+        out = self.helper.update(sd.events, cs_sp, self.ssm.state, self.ssm.soft_disable_timer, sd.enabled,
+                                 self.mads.enabled, sp_ahead=ahead)
+        for e in out:
           sd.events_sp.add(e)
+      self.out.append(out)
       sd.enabled, sd.active = self.ssm.update(sd.events)
       cs = car_state(lkas)
       self.mads.update(cs)
@@ -294,8 +314,10 @@ class TestEdges(OpenpilotTestCase):
     d.step(esp=True, switch=True, n=300)
     a = len(d.rows)
     d.step(esp=True, switch=False, n=300)   # vsa_switch.py: a fault indication -> unconfirmed for the drive
-    self.assertEqual(d.helper.update(d.sd.events, SimpleNamespace(vsaOffSwitch=False), State.disabled, 0, False, True), [])
     self.assertTrue(any(r[1] == "Electronic Stability Control Disabled" for r in d.rows[a:]), "upstream's text again")
+    self.assertEqual(d.rows[-1][6], MadsState.disabled, "push19's end state, not paused")
+    self.assertEqual(d.helper.update(d.sd.events, SimpleNamespace(vsaOffSwitch=False), State.disabled, 0, False, False), [],
+                     "nothing more once MADS is off")
 
   def test_the_helper_alone(self):
     h = VsaOffAlert()
@@ -313,8 +335,226 @@ class TestEdges(OpenpilotTestCase):
     self.assertEqual(out, [EventNameSP.vsaOffSwitch, EventNameSP.silentVsaOff], "the announcement once per episode")
     alerts = [SimpleNamespace(alert_type=t) for t in REPLACES + ("doorOpen/noEntry",)]
     self.assertEqual([a.alert_type for a in h.adjust_alerts(alerts, [], AlertManager(), 0)[0]], ["doorOpen/noEntry"])
-    h.update(ev, SimpleNamespace(vsaOffSwitch=False), State.disabled, 0, False, True)
+    # the flag gone with espDisabled still raised: a fault ending - vsaOffFault while MADS is on and openpilot off
+    self.assertEqual(h.update(ev, SimpleNamespace(vsaOffSwitch=False), State.disabled, 0, False, True),
+                     [EventNameSP.vsaOffFault])
+    self.assertTrue(h.fault_end)
     self.assertEqual(h.adjust_alerts(alerts, [], AlertManager(), 0)[0], alerts, "unconfirmed: untouched")
+    self.assertEqual(h.update(ev, SimpleNamespace(vsaOffSwitch=False), State.disabled, 0, True, True), [],
+                     "not with openpilot engaged: its soft disable carries on")
+    self.assertEqual(h.update(ev, SimpleNamespace(vsaOffSwitch=False), State.disabled, 0, False, False), [],
+                     "not with MADS off")
+    acc = Events()
+    acc.add(EventName.espDisabled)
+    acc.add(EventName.accFaulted)
+    self.assertEqual(h.update(acc, SimpleNamespace(vsaOffSwitch=False), State.disabled, 0, False, True), [],
+                     "not beside another IMMEDIATE_DISABLE: accFaulted disables MADS with the VSA's own text")
+    self.assertEqual(h.update(ev, SimpleNamespace(vsaOffSwitch=True), State.disabled, 0, False, True),
+                     [EventNameSP.vsaOffFault], "and no calm presentation again until ESP_DISABLED has cleared")
+    self.assertEqual(h.update(Events(), SimpleNamespace(vsaOffSwitch=False), State.disabled, 0, False, True), [])
+    self.assertFalse(h.fault_end)
+    self.assertEqual(h.update(ev, SimpleNamespace(vsaOffSwitch=True), State.disabled, 0, False, True)[:2],
+                     [EventNameSP.vsaOffSwitch, EventNameSP.silentVsaOff], "a new episode after a clear")
+
+  def test_sp_ahead(self):
+    class SM:
+      logMonoTime = {'carStateSP': 2000}
+    self.assertTrue(sp_ahead(SM(), 1000))
+    self.assertFalse(sp_ahead(SM(), 2000))
+    self.assertFalse(sp_ahead(SM(), 3000))
+    self.assertFalse(sp_ahead({}, 1000), "never raises")
+    self.assertFalse(sp_ahead(None, 1000))
+
+
+class TestFaultDuringAnEpisode(OpenpilotTestCase):
+  """push20 review F1: a fault indication during a confirmed episode left MADS paused, refusing silent resumes against
+  espDisabled's NO_ENTRY, and resuming lateral by itself once VSA was on. push19's end state is MADS disabled."""
+
+  def test_mads_only_ends_disabled_with_push19s_alarm_and_never_resumes(self, mocker):
+    ends = {}
+    for helper in (True, False):
+      d = Drive(mocker, mads=True, helper=helper)
+      d.step(n=100)
+      d.step(esp=True, switch=True, n=300)
+      a = len(d.rows)
+      d.step(esp=True, switch=False, n=300)   # a guard bit: the flag drops, ESP_DISABLED still set
+      d.step(n=100)                           # VSA back on
+      ends[helper] = d.rows[-1][6]
+      if not helper:
+        continue
+      self.assertEqual(d.out[a], [EventNameSP.vsaOffFault])
+      self.assertEqual(d.rows[a][6], MadsState.disabled, "on the fault frame itself")
+      self.assertEqual(d.rows[a][:4], FAULT_ALERT, "push19's words, sound and visual")
+      self.assertEqual(d.rows[a][4], "vsaOffFault/immediateDisable")
+      self.assertEqual(process_hud_alert(d.rows[a][3]), (False, True), "0x500 STEERING_REQUIRED, as push19")
+      self.assertEqual({r[6] for r in d.rows[a:]}, {MadsState.disabled}, "and it never resumes, not even with VSA on")
+      self.assertEqual(d.sounds(a), [AudibleAlert.warningImmediate], "no refuse without a press")
+      self.assertFalse(any(r[0] == "VSA Off" for r in d.rows[a:]), "the calm texts are gone")
+      self.assertEqual(sum(EventNameSP.vsaOffFault in o for o in d.out), 1, "raised once")
+    self.assertEqual(ends, {True: MadsState.disabled, False: MadsState.disabled}, "push19's end state")
+
+  def test_a_held_fault_that_clears_leaves_mads_off(self, mocker):
+    d = Drive(mocker, mads=True)
+    d.step(n=100)
+    d.step(esp=True, switch=True, n=300)
+    a = len(d.rows)
+    d.step(esp=True, switch=False, n=300, extra=(EventName.carNotReady,))   # vsaStoredFault's carNotReady (NO_ENTRY)
+    d.step(esp=True, switch=False, n=200)                                   # the fault clears, VSA still off
+    d.step(n=100)                                                           # VSA on
+    self.assertEqual({r[6] for r in d.rows[a:]}, {MadsState.disabled})
+
+  def test_a_flag_of_two_frames(self, mocker):
+    # 0x1EA b6.2 one batch after the edge: the flag is True for two frames only
+    d = Drive(mocker, mads=True)
+    d.step(n=100)
+    d.step(esp=True, switch=True, n=2)
+    d.step(esp=True, switch=False, n=600)
+    d.step(n=100)
+    self.assertEqual(d.rows[101][6], MadsState.paused)
+    self.assertEqual(d.rows[102][6], MadsState.disabled)
+    self.assertEqual({r[6] for r in d.rows[102:]}, {MadsState.disabled}, "no resume")
+    self.assertEqual(d.rows[102][:4], FAULT_ALERT)
+
+  def test_beside_accfaulted_its_own_disable(self, mocker):
+    d = Drive(mocker, mads=True)
+    d.step(n=100)
+    d.step(esp=True, switch=True, n=300)
+    a = len(d.rows)
+    d.step(esp=True, switch=False, n=50, extra=(EventName.accFaulted,))
+    self.assertEqual(d.out[a], [], "accFaulted's IMMEDIATE_DISABLE does it (vsa_fault_alert.py names the VSA)")
+    self.assertEqual(d.rows[a][6], MadsState.disabled)
+    self.assertEqual(d.rows[a][4], "accFaulted/immediateDisable")
+
+  def test_openpilot_soft_disabling_carries_on_as_push19(self, mocker):
+    runs = {}
+    for helper in (True, False):
+      d = Drive(mocker, op=True, mads=True, helper=helper)
+      d.step(n=100)
+      d.step(esp=True, switch=True, n=100)
+      d.step(esp=True, switch=False, n=500)
+      d.step(n=100)
+      runs[helper] = d
+    d, p19 = runs[True], runs[False]
+    off = [r[5] for r in d.rows].index(State.disabled)
+    self.assertEqual(off, [r[5] for r in p19.rows].index(State.disabled), "upstream's 3 s, unchanged")
+    self.assertTrue(all(r[0] == "TAKE CONTROL IMMEDIATELY" for r in d.rows[200:off]), "push19's alert from the fault on")
+    self.assertEqual(d.rows[off - 1][2:4], (AudibleAlert.warningImmediate, VisualAlert.steerRequired))
+    self.assertFalse(any(EventNameSP.vsaOffFault in o or EventNameSP.vsaOffDisengaged in o for o in d.out))
+    self.assertEqual({r[6] for r in d.rows[off:]}, {MadsState.disabled}, "MADS ends with it, as push19")
+    self.assertEqual([r[5:] for r in d.rows[200:]], [r[5:] for r in p19.rows[200:]], "states frame for frame")
+
+
+class TestCarStateSPAhead(OpenpilotTestCase):
+  """push20 review F2: selfdrived reads carState oldest-first and carStateSP newest-first; behind by 3 frames at VSA ON it
+  saw the flag gone beside espDisabled."""
+
+  def test_vsa_on_while_ahead_is_calm(self, mocker):
+    d = Drive(mocker, op=True, mads=True)
+    d.step(n=100)
+    d.step(esp=True, switch=True, n=150)
+    d.step(esp=True, switch=False, ahead=True, n=3)   # carStateSP already says VSA on, carState not yet
+    d.step(n=50)
+    d.assert_calm(self)
+    self.assertEqual(d.sounds(), [AudibleAlert.prompt])
+    self.assertEqual((d.rows[-1][5], d.rows[-1][6]), (State.enabled, MadsState.enabled))
+    m = Drive(mocker, mads=True)
+    m.step(n=100)
+    m.step(esp=True, switch=True, n=500)
+    m.step(esp=True, switch=False, ahead=True, n=3)
+    m.step(n=10)
+    m.assert_calm(self)
+    self.assertEqual(m.sounds(), [AudibleAlert.prompt], "no refuse, no alarm")
+    self.assertEqual(m.rows[-1][6], MadsState.enabled, "resumed")
+
+  def test_a_fault_while_ahead_waits_half_a_second_at_most(self, mocker):
+    d = Drive(mocker, mads=True)
+    d.step(n=100)
+    d.step(esp=True, switch=True, n=300)
+    a = len(d.rows)
+    d.step(esp=True, switch=False, ahead=True, n=AHEAD_HOLD_FRAMES + 20)
+    first = next(i for i, o in enumerate(d.out) if EventNameSP.vsaOffFault in o)
+    self.assertEqual(first, a + AHEAD_HOLD_FRAMES)
+    self.assertEqual(d.rows[-1][6], MadsState.disabled)
+    # not ahead: at once
+    d = Drive(mocker, mads=True)
+    d.step(n=100)
+    d.step(esp=True, switch=True, n=300)
+    d.step(esp=True, switch=False)
+    self.assertEqual(d.out[-1], [EventNameSP.vsaOffFault])
+
+
+class TestOnePrompt(OpenpilotTestCase):
+  def test_lkas_presses_do_not_bring_the_prompt_or_a_refuse_back(self, mocker):
+    # route 191's real order: the prompt, then a press inside its 3 s (disengage), a press that arms it (refuse), a press
+    # that turns it off (disengage). push20 as built played the prompt again after the first and the refuse again after
+    # the last, as the AlertManager re-showed them
+    d = Drive(mocker, mads=True)
+    d.step(n=100)
+    d.step(esp=True, switch=True, n=140)
+    d.step(esp=True, switch=True, lkas=True)
+    d.step(esp=True, switch=True, n=110)
+    d.step(esp=True, switch=True, lkas=True)
+    d.step(esp=True, switch=True, n=100)
+    d.step(esp=True, switch=True, lkas=True)
+    d.step(esp=True, switch=True, n=400)
+    self.assertEqual(d.sounds(), [AudibleAlert.prompt, AudibleAlert.disengage, AudibleAlert.refuse, AudibleAlert.disengage])
+    types = [r[4] for r in d.rows]
+    for t in ("vsaOffAnnounce/permanent", "vsaOffSwitch/noEntry"):
+      shown = [i for i, x in enumerate(types) if x == t]
+      self.assertEqual(shown, list(range(shown[0], shown[-1] + 1)), f"{t} shown in one stretch")
+    d.assert_calm(self)
+
+  def test_a_second_episode_gets_its_own_prompt(self, mocker):
+    d = Drive(mocker, mads=True)
+    d.step(n=100)
+    d.step(esp=True, switch=True, n=500)
+    d.step(n=300)
+    d.step(esp=True, switch=True, n=500)
+    d.step(n=100)
+    self.assertEqual(d.sounds(), [AudibleAlert.prompt, AudibleAlert.prompt])
+    self.assertEqual([i for i, o in enumerate(d.out) if EventNameSP.vsaOffAnnounce in o],
+                     list(range(100, 100 + ANNOUNCE_FRAMES)) + list(range(900, 900 + ANNOUNCE_FRAMES)))
+    self.assertEqual([r[6] for r in (d.rows[500], d.rows[850], d.rows[1300], d.rows[-1])],
+                     [MadsState.paused, MadsState.enabled, MadsState.paused, MadsState.enabled])
+    d.assert_calm(self)
+
+  def test_no_announcement_while_openpilot_is_engaged(self, mocker):
+    d = Drive(mocker, op=True, mads=True)
+    d.step(n=100)
+    d.step(esp=True, switch=True, n=1000)
+    self.assertFalse(any(EventNameSP.vsaOffAnnounce in o for o in d.out), "openpilot's soft disable carries the prompt")
+    self.assertEqual(d.rows[100][4], "vsaOffSwitch/softDisable")
+    self.assertEqual(d.sounds(), [AudibleAlert.prompt, AudibleAlert.disengage])
+
+  def test_the_announcement_goes_when_vsa_is_back_on(self, mocker):
+    d = Drive(mocker, mads=True)
+    d.step(n=100)
+    d.step(esp=True, switch=True, n=100)
+    d.step(n=100)
+    self.assertFalse(any(r[0] == "VSA Off" for r in d.rows[201:]), "not left up for the rest of its 3 s")
+    self.assertEqual(d.rows[-1][6], MadsState.enabled)
+
+
+class TestUnifiedEngagementMode(OpenpilotTestCase):
+  def test_a_refused_set_does_not_arm_mads(self, mocker):
+    # push20 review F4: with UEM (sunnypilot's default) SET while VSA was off armed MADS paused, and lateral came on by
+    # itself when VSA was back on. Now it stays off, as with UEM off; an LKAS press still arms it (test_lkas_while_vsa_is_off)
+    d = Drive(mocker, uem=True)
+    d.step(n=100)
+    d.step(esp=True, switch=True, n=100)
+    a = len(d.rows)
+    d.step(esp=True, switch=True, set_btn=True)
+    d.step(esp=True, switch=True, n=100)
+    d.step(n=100)
+    self.assertEqual({r[6] for r in d.rows}, {MadsState.disabled})
+    self.assertEqual({r[5] for r in d.rows}, {State.disabled})
+    self.assertEqual(d.sounds(a), [AudibleAlert.refuse])
+
+  def test_uem_otherwise_unchanged(self, mocker):
+    d = Drive(mocker, uem=True)
+    d.step(n=10)
+    d.step(set_btn=True)
+    self.assertEqual((d.rows[-1][5], d.rows[-1][6]), (State.enabled, MadsState.enabled))
 
 
 class TestTables(OpenpilotTestCase):
@@ -333,6 +573,12 @@ class TestTables(OpenpilotTestCase):
     self.assertEqual(EVENTS_SP[EventNameSP.vsaOffSwitch][ET.PERMANENT].audible_alert, AudibleAlert.none)
     self.assertEqual(EVENTS_SP[EventNameSP.vsaOffSwitch][ET.PERMANENT].priority, Priority.LOWER)
     self.assertIn(EventNameSP.silentVsaOff, GEARS_ALLOW_PAUSED_SILENT)
+    # the fault ending is push19's own alert: upstream's espDisabled ends its soft disable on it
+    self.assertEqual(set(EVENTS_SP[EventNameSP.vsaOffFault]), {ET.IMMEDIATE_DISABLE})
+    a = EVENTS_SP[EventNameSP.vsaOffFault][ET.IMMEDIATE_DISABLE]
+    self.assertEqual((a.alert_text_1, a.alert_text_2, a.audible_alert, a.visual_alert), FAULT_ALERT)
+    self.assertEqual((a.alert_status, a.priority), (AlertStatus.critical, Priority.HIGHEST))
+    self.assertEqual(ONE_SHOT, ("vsaOffAnnounce/permanent", "vsaOffDisengaged/permanent", "vsaOffSwitch/noEntry"))
 
   def test_texts_fit_the_mici_alert_renderer(self):
     try:
@@ -382,8 +628,8 @@ class TestCereal(OpenpilotTestCase):
     self.assertRegex(block, r"\n  vsaOffSwitch @7 :Bool;")
     self.assertIn("  vsaOffSwitch: bool = auto_field()", STRUCTS.read_text())
     enum = custom.OnroadEventSP.EventName.schema.enumerants
-    self.assertEqual([enum[n] for n in ("vsaOffSwitch", "silentVsaOff", "vsaOffAnnounce", "vsaOffDisengaged")],
-                     [42, 43, 44, 45])
+    self.assertEqual([enum[n] for n in ("vsaOffSwitch", "silentVsaOff", "vsaOffAnnounce", "vsaOffDisengaged",
+                                        "vsaOffFault")], [42, 43, 44, 45, 46])
 
   def test_round_trip(self):
     from openpilot.selfdrive.car.helpers import convert_to_capnp
@@ -399,8 +645,14 @@ class TestSelfdrivedWiring(OpenpilotTestCase):
     src = SELFDRIVED.read_text(encoding="utf-8")
     self.assertIn("self.vsa_off_alert = VsaOffAlert()", src)
     call = re.search(r"self\.vsa_off_alert\.update\(self\.events, self\.sm\['carStateSP'\], self\.state_machine\.state,\s*" +
-                     r"self\.state_machine\.soft_disable_timer, self\.enabled, self\.mads\.enabled\)", src)
+                     r"self\.state_machine\.soft_disable_timer, self\.enabled, self\.mads\.enabled,\s*" +
+                     r"sp_ahead=vsa_off_sp_ahead\(self\.sm, self\.car_state_mono_time\)\)", src)
     self.assertTrue(call)
+    # the carState's logMonoTime is taken where it is received
+    sample = src[src.index("def data_sample("):src.index("def update_alerts(")]
+    self.assertIn("_car_state = messaging.recv_one(self.car_state_sock)", sample)
+    self.assertIn("self.car_state_mono_time = _car_state.logMonoTime", sample)
+    self.assertIn("self.car_state_mono_time = 0", src)
     self.assertLess(src.index("car_events = self.car_events.update("), call.start())
     self.assertLess(src.index("self.vsa_fault_alert.update("), call.start())
     self.assertLess(call.start(), src.index("def step("))

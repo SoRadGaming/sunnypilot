@@ -36,7 +36,8 @@ from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 from openpilot.sunnypilot.selfdrive.selfdrived.eps_latch_alert import EpsLatchAlert  # FORK(LKAS-GATEWAY)
 from openpilot.sunnypilot.selfdrive.selfdrived.brake_lamp_alert import BrakeLampAlert  # FORK(BRAKE-LAMP-RELAY)
 from openpilot.sunnypilot.selfdrive.selfdrived.vsa_fault_alert import VsaFaultAlert  # FORK(HONDA_ACCORD_9G_AU)
-from openpilot.sunnypilot.selfdrive.selfdrived.vsa_off_alert import VsaOffAlert  # FORK(HONDA_ACCORD_9G_AU) push20
+from openpilot.sunnypilot.selfdrive.selfdrived.vsa_off_alert import VsaOffAlert, \
+  sp_ahead as vsa_off_sp_ahead  # FORK(HONDA_ACCORD_9G_AU) push20
 from openpilot.sunnypilot.selfdrive.controls.lib.steer_saturated import SteerSaturatedAlert  # FORK(LKAS-GATEWAY)
 from openpilot.sunnypilot.selfdrive.selfdrived.lane_block_alert import LaneBlockAlert  # FORK(HUD)
 from openpilot.sunnypilot.selfdrive.selfdrived.car_stock_alert import CarStockAlert  # FORK(HONDA_ACCORD_9G_AU)
@@ -202,6 +203,7 @@ class SelfdriveD(CruiseHelper):
     self.brake_lamp_alert = BrakeLampAlert(self.CP, self.params)
     self.vsa_fault_alert = VsaFaultAlert()  # FORK(HONDA_ACCORD_9G_AU): name the VSA's own fault; no engagement while it holds one
     self.vsa_off_alert = VsaOffAlert()  # FORK(HONDA_ACCORD_9G_AU) push20: the driver's confirmed VSA OFF switch, said calmly
+    self.car_state_mono_time = 0  # FORK(HONDA_ACCORD_9G_AU) push20: logMonoTime of the carState being processed (data_sample)
     self.lane_block_alert = LaneBlockAlert()  # FORK(HUD): the comma 4's lane-block tile: no block alerts, a refused nudge chimes
     self.car_stock_alert = CarStockAlert(self.CP)  # FORK(HONDA_ACCORD_9G_AU): KTuner - stock on purpose is not a fault
     # FORK(CLOSE-FOLLOW): the Elesys Accord's four dash bars - the distance button steps 4 -> 3 -> 2 -> 1 -> 4, 1 bar is
@@ -335,8 +337,10 @@ class SelfdriveD(CruiseHelper):
     # FORK(HONDA_ACCORD_9G_AU) push20: the driver's confirmed VSA OFF switch (vsa_off_alert.py). Upstream's espDisabled,
     # above, stays in `events` and still soft-disables and refuses; this adds the SP events that say it calmly, pause MADS
     # (mads.py) instead of disabling it, and give the one prompt and the disengage chime. Unconfirmed: nothing.
+    # sp_ahead: carStateSP from a later card frame than this carState (selfdrived behind), see vsa_off_alert.py
     for e in self.vsa_off_alert.update(self.events, self.sm['carStateSP'], self.state_machine.state,
-                                       self.state_machine.soft_disable_timer, self.enabled, self.mads.enabled):
+                                       self.state_machine.soft_disable_timer, self.enabled, self.mads.enabled,
+                                       sp_ahead=vsa_off_sp_ahead(self.sm, self.car_state_mono_time)):
       self.events_sp.add(e)
 
     # FORK(LKAS-GATEWAY): warnings only, so a latched EPS never costs longitudinal or engagement.
@@ -596,6 +600,8 @@ class SelfdriveD(CruiseHelper):
   def data_sample(self):
     _car_state = messaging.recv_one(self.car_state_sock)
     CS = _car_state.carState if _car_state else self.CS_prev
+    if _car_state:
+      self.car_state_mono_time = _car_state.logMonoTime  # FORK(HONDA_ACCORD_9G_AU) push20: vsa_off_alert.py's sp_ahead
 
     self.sm.update(0)
 

@@ -503,4 +503,13 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
       AlertStatus.normal, AlertSize.mid,
       Priority.LOW, VisualAlert.none, AudibleAlert.disengage, 2.),
   },
+
+  # a fault indication (or a VSA silence) ended a confirmed episode with VSA still off - vsa_switch.py dropped the flag:
+  # push19's end state. MADS, paused by the switch, is disabled, so it never resumes by itself, with push19's words,
+  # sound and visual (upstream's espDisabled ends its soft disable on this alert). Raised by vsa_off_alert.py only while
+  # MADS is paused by the switch and openpilot is off, and not beside another IMMEDIATE_DISABLE (accFaulted, which brings
+  # the VSA's own text); selfdrived's state machine never reads events_sp, so it moves only MADS.
+  EventNameSP.vsaOffFault: {
+    ET.IMMEDIATE_DISABLE: ImmediateDisableAlert("Electronic Stability Control Disabled"),
+  },
 }
